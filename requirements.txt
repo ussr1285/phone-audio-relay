@@ -1,0 +1,2 @@
+pyaudiowpatch==0.2.12.9
+websockets==17.4

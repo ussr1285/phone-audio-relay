@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PC 소리</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: sans-serif; }
+  #go { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #1d3b2a;
+        color: #fff; font-size: 8vw; }
+  #info { position: fixed; left: 0; right: 0; bottom: 4vh; text-align: center; font-size: 4.5vw; line-height: 1.6; }
+  #vol { width: 80vw; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<button id="go">눌러서 PC 소리 듣기</button>
+<div id="info" class="hidden">
+  <div id="state">연결 중</div>
+  <div>지연(휴대폰 버퍼): <span id="lat">-</span> ms</div>
+  <div>음량 <input id="vol" type="range" min="0" max="2" step="0.05" value="1"></div>
+</div>
+<script>
+const workletSrc = `
+class Ring extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.q = []; this.off = 0; this.size = 0; this.ch = 2;
+    this.target = 0; this.max = 0; this.started = false;
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (d.cfg) { this.ch = d.cfg.ch; this.target = d.cfg.target; this.max = d.cfg.max; return; }
+      this.q.push(d); this.size += d.length / this.ch;
+      // 너무 쌓이면 오래된 것부터 버려 지연을 되돌린다
+      while (this.size > this.max && this.q.length > 1) {
+        const f = this.q.shift(); this.size -= (f.length / this.ch) - this.off / this.ch; this.off = 0;
+      }
+    };
+    this.n = 0;
+  }
+  process(inputs, outputs) {
+    const out = outputs[0], L = out[0], R = out[1] || out[0], n = L.length;
+    if (!this.started) {
+      if (this.size >= this.target) this.started = true;
+      else { L.fill(0); R.fill(0); return true; }
+    }
+    for (let i = 0; i < n; i++) {
+      if (!this.q.length) { L.fill(0, i); R.fill(0, i); this.started = false; break; }
+      const f = this.q[0];
+      L[i] = f[this.off]; R[i] = this.ch > 1 ? f[this.off + 1] : f[this.off];
+      this.off += this.ch; this.size--;
+      if (this.off >= f.length) { this.q.shift(); this.off = 0; }
+    }
+    if (++this.n % 20 === 0) this.port.postMessage(this.size);
+    return true;
+  }
+}
+registerProcessor('ring', Ring);`;
+
+const $ = (id) => document.getElementById(id);
+let ctx, node, gain, ws, wakeLock;
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+
+function connect(rate) {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  let ch = 2;
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      const [, r, c] = e.data.split(' ');
+      ch = +c;
+      node.port.postMessage({ cfg: { ch, target: Math.round(+r * 0.06), max: Math.round(+r * 0.2) } });
+      $('state').textContent = `받는 중 (${r} Hz)`;
+      return;
+    }
+    const s = new Int16Array(e.data), f = new Float32Array(s.length);
+    for (let i = 0; i < s.length; i++) f[i] = s[i] / 32768;
+    node.port.postMessage(f, [f.buffer]);
+  };
+  ws.onclose = () => { $('state').textContent = '끊김, 다시 연결 중'; setTimeout(() => connect(rate), 1000); };
+}
+
+$('go').onclick = async () => {
+  ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSrc], { type: 'text/javascript' })));
+  node = new AudioWorkletNode(ctx, 'ring', { outputChannelCount: [2] });
+  gain = ctx.createGain();
+  node.connect(gain).connect(ctx.destination);
+  node.port.onmessage = (e) => {
+    const ms = Math.round(e.data / ctx.sampleRate * 1000 + (ctx.outputLatency || ctx.baseLatency || 0) * 1000);
+    $('lat').textContent = ms;
+  };
+  $('vol').oninput = () => { gain.gain.value = +$('vol').value; };
+  await ctx.resume();
+  $('go').classList.add('hidden');
+  $('info').classList.remove('hidden');
+  keepAwake();
+  connect(ctx.sampleRate);
+};
+</script>
+</body>
+</html>
